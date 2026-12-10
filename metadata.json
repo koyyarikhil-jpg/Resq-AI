@@ -1,0 +1,6 @@
+{
+  "name": "RESQ AI",
+  "description": "Autonomous emergency response and supply chain logistics swarm platform powered by collaborative AI agents, live disaster monitoring, and route optimization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
