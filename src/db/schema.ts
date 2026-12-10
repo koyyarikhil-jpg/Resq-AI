@@ -84,7 +84,7 @@ export const affectedLocations = pgTable(
   (table) => [index('idx_affected_locations_disaster').on(table.disasterId)],
 );
 
-// 5. Emergency Requests
+// 5. Emergency Requests / Incidents
 export const emergencyRequests = pgTable(
   'emergency_requests',
   {
@@ -101,7 +101,9 @@ export const emergencyRequests = pgTable(
     affectedPeople: integer('affected_people').notNull(),
     priority: text('priority').notNull(), // Critical, High, Medium, Low
     status: text('status').default('Pending').notNull(), // Pending, Analyzing, Planned, Approved, Dispatched, In Transit, Delivered, Rejected
+    lifecycleStage: text('lifecycle_stage').default('REPORTED').notNull(), // REPORTED, VERIFIED, PRIORITIZED, ASSIGNED, RESPONDING, RESOLVED
     notes: text('notes').default('').notNull(),
+    attachmentDataUrl: text('attachment_data_url'),
     orchestrationSummary: text('orchestration_summary').default('').notNull(),
     approvedByUserId: integer('approved_by_user_id').references(() => users.id),
     createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -334,9 +336,92 @@ export const auditLogs = pgTable(
   (table) => [index('idx_audit_logs_entity').on(table.entityType, table.entityId)],
 );
 
+// 18. Incident Lifecycle Updates
+export const incidentUpdates = pgTable(
+  'incident_updates',
+  {
+    id: serial('id').primaryKey(),
+    requestId: integer('request_id')
+      .references(() => emergencyRequests.id, { onDelete: 'cascade' })
+      .notNull(),
+    stage: text('stage').notNull(), // REPORTED, VERIFIED, PRIORITIZED, ASSIGNED, RESPONDING, RESOLVED
+    authorEmail: text('author_email').notNull(),
+    authorRole: text('author_role').notNull(),
+    note: text('note').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('idx_incident_updates_request').on(table.requestId)],
+);
+
+// 19. Emergency Shelters
+export const shelters = pgTable('shelters', {
+  id: serial('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  name: text('name').notNull(),
+  region: text('region').notNull(),
+  latitude: doublePrecision('latitude').notNull(),
+  longitude: doublePrecision('longitude').notNull(),
+  capacity: integer('capacity').default(250).notNull(),
+  occupied: integer('occupied').default(0).notNull(),
+  status: text('status').default('Open').notNull(), // Open, Near Capacity, Full, Closed
+  facilities: text('facilities').default('Medical Bay · Drinking Water · Power Backup').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// 20. Rescue Teams
+export const rescueTeams = pgTable('rescue_teams', {
+  id: serial('id').primaryKey(),
+  teamCode: text('team_code').notNull().unique(),
+  name: text('name').notNull(),
+  specialization: text('specialization').notNull(), // Flood Swift-Water, Urban Search & Rescue, Medical Trauma, Evacuation Logistics
+  qualifications: text('qualifications').notNull(),
+  memberCount: integer('member_count').default(6).notNull(),
+  baseRegion: text('base_region').notNull(),
+  status: text('status').default('Available').notNull(), // Available, Assigned, Responding, Stand Down
+  contactPhone: text('contact_phone').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// 21. Volunteers
+export const volunteers = pgTable('volunteers', {
+  id: serial('id').primaryKey(),
+  fullName: text('full_name').notNull(),
+  email: text('email').notNull(),
+  phone: text('phone').notNull(),
+  skills: text('skills').notNull(),
+  region: text('region').notNull(),
+  teamId: integer('team_id').references(() => rescueTeams.id),
+  availability: text('availability').default('Available').notNull(), // Available, Deployed, Off Duty
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// 22. Rescue Assignments
+export const rescueAssignments = pgTable(
+  'rescue_assignments',
+  {
+    id: serial('id').primaryKey(),
+    teamId: integer('team_id')
+      .references(() => rescueTeams.id, { onDelete: 'cascade' })
+      .notNull(),
+    requestId: integer('request_id')
+      .references(() => emergencyRequests.id, { onDelete: 'cascade' })
+      .notNull(),
+    missionTitle: text('mission_title').notNull(),
+    taskProgress: text('task_progress').default('Assigned').notNull(), // Assigned, En Route, On Site, Completed
+    progressPct: integer('progress_pct').default(10).notNull(),
+    assignedBy: text('assigned_by').notNull(),
+    notes: text('notes').default('').notNull(),
+    assignedAt: timestamp('assigned_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [index('idx_rescue_assignments_request').on(table.requestId)],
+);
+
 // Relations
 export const emergencyRequestsRelations = relations(emergencyRequests, ({ many, one }) => ({
   items: many(requestItems),
+  updates: many(incidentUpdates),
+  assignments: many(rescueAssignments),
   disaster: one(disasters, {
     fields: [emergencyRequests.disasterId],
     references: [disasters.id],

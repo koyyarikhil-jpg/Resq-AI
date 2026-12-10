@@ -3,9 +3,19 @@ import { Bell, CheckCheck, Shield, Settings, AlertTriangle } from 'lucide-react'
 import { authFetch } from '../lib/firebase.ts';
 import type { AppNotification, AppRole, AuditLog, DbUser } from '../types/resq.ts';
 
-export function NotificationsPage({ onReadUpdated }: { onReadUpdated: () => void }) {
+export function NotificationsPage({
+  onReadUpdated,
+  canBroadcast = false,
+}: {
+  onReadUpdated: () => void;
+  canBroadcast?: boolean;
+}) {
   const [items, setItems] = useState<AppNotification[]>([]);
   const [filterType, setFilterType] = useState('All');
+  const [title, setTitle] = useState('');
+  const [message, setMessage] = useState('');
+  const [severity, setSeverity] = useState<'Info' | 'Warning' | 'Critical'>('Warning');
+  const [broadcastMsg, setBroadcastMsg] = useState<string | null>(null);
 
   const load = async () => {
     const res = await authFetch('/api/notifications');
@@ -26,6 +36,22 @@ export function NotificationsPage({ onReadUpdated }: { onReadUpdated: () => void
     });
     await load();
     onReadUpdated();
+  };
+
+  const handleBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBroadcastMsg(null);
+    const res = await authFetch('/api/announcements', {
+      method: 'POST',
+      body: JSON.stringify({ title, message, severity }),
+    });
+    if (res.ok) {
+      setTitle('');
+      setMessage('');
+      setBroadcastMsg('Announcement broadcasted live to connected operators.');
+      await load();
+      onReadUpdated();
+    }
   };
 
   const visible = filterType === 'All' ? items : items.filter((i) => i.type === filterType);
@@ -62,6 +88,48 @@ export function NotificationsPage({ onReadUpdated }: { onReadUpdated: () => void
           </button>
         </div>
       </div>
+
+      {canBroadcast && (
+        <form onSubmit={handleBroadcast} className="bg-[#111827] border border-slate-800 rounded-lg p-5 space-y-3">
+          <div className="text-sm font-semibold text-white">Broadcast Command Announcement</div>
+          {broadcastMsg && <div className="text-xs text-emerald-400">{broadcastMsg}</div>}
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <input
+              type="text"
+              required
+              placeholder="Alert Title"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-xs text-slate-100"
+            />
+            <select
+              value={severity}
+              onChange={(e) => setSeverity(e.target.value as 'Info' | 'Warning' | 'Critical')}
+              className="px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-xs text-slate-100"
+            >
+              <option value="Info">Info</option>
+              <option value="Warning">Warning</option>
+              <option value="Critical">Critical</option>
+            </select>
+            <input
+              type="text"
+              required
+              placeholder="Operational directive for all active squads..."
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              className="md:col-span-2 px-3 py-2 rounded bg-[#0B1120] border border-slate-700 text-xs text-slate-100"
+            />
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              className="px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-xs font-medium text-white cursor-pointer"
+            >
+              Broadcast Alert
+            </button>
+          </div>
+        </form>
+      )}
 
       <div className="bg-[#111827] border border-slate-800 rounded-lg divide-y divide-slate-800">
         {visible.length === 0 ? (
@@ -230,6 +298,9 @@ export function UsersRolesPage({ currentUser }: { currentUser: DbUser }) {
                         <option value="Emergency Coordinator">Emergency Coordinator</option>
                         <option value="Warehouse Manager">Warehouse Manager</option>
                         <option value="Logistics Operator">Logistics Operator</option>
+                        <option value="Rescue Personnel">Rescue Personnel</option>
+                        <option value="Volunteer">Volunteer</option>
+                        <option value="Regular User">Regular User</option>
                       </select>
                     </td>
                   </tr>

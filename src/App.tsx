@@ -17,6 +17,7 @@ import {
   Users,
   Settings,
   UserCheck,
+  Shield,
   LogOut,
   Menu,
   X,
@@ -30,6 +31,7 @@ import { DisasterMonitoring } from './components/DisasterMonitoring.tsx';
 import { LiveOperationalMap } from './components/LiveOperationalMap.tsx';
 import { AgentSwarmPage } from './components/AgentSwarmPage.tsx';
 import { EmergencyRequestsPage } from './components/EmergencyRequestsPage.tsx';
+import { RescueTeamsPage } from './components/RescueTeamsPage.tsx';
 import { InventoryPage, WarehousesPage } from './components/InventoryWarehousesPage.tsx';
 import {
   DeliveriesPage,
@@ -57,6 +59,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'map', label: 'Interactive Live Map', section: 'Operations', icon: MapIcon },
   { id: 'agents', label: 'AI Agent Swarm', section: 'Intelligence', icon: Cpu },
   { id: 'requests', label: 'Emergency Requests', section: 'Operations', icon: ClipboardList },
+  { id: 'rescue', label: 'Rescue & Shelters', section: 'Operations', icon: Shield },
   { id: 'inventory', label: 'Inventory Control', section: 'Supply Chain', icon: Package },
   { id: 'warehouses', label: 'Warehouses', section: 'Supply Chain', icon: WarehouseIcon },
   { id: 'vehicles', label: 'Fleet Vehicles', section: 'Logistics', icon: Truck },
@@ -134,9 +137,12 @@ export default function App() {
           'disaster:updated',
           'request:created',
           'request:updated',
+          'incident:lifecycle',
+          'rescue:updated',
           'delivery:dispatched',
           'gps:tick',
           'inventory:updated',
+          'announcement',
         ].includes(msg.event)
       ) {
         if (msg.event === 'swarm:completed') {
@@ -145,6 +151,13 @@ export default function App() {
           setLiveBanner('Relief convoy dispatched and inventory reserved.');
         } else if (msg.event === 'disaster:created') {
           setLiveBanner('New disaster alert logged in monitoring feed.');
+        } else if (msg.event === 'announcement') {
+          const payload = msg.payload as { title?: string; message?: string } | undefined;
+          setLiveBanner(payload?.title ? `${payload.title}: ${payload.message ?? ''}` : 'Command announcement broadcasted.');
+        } else if (msg.event === 'incident:lifecycle') {
+          setLiveBanner('Incident lifecycle status updated.');
+        } else if (msg.event === 'rescue:updated') {
+          setLiveBanner('Rescue team / shelter operational status updated.');
         }
         void loadDashboard();
       }
@@ -180,6 +193,17 @@ export default function App() {
   }
 
   const canManageOps = ['Administrator', 'Emergency Coordinator'].includes(dbUser.role);
+  const canReportIncidents = [
+    'Administrator',
+    'Emergency Coordinator',
+    'Volunteer',
+    'Regular User',
+  ].includes(dbUser.role);
+  const canUpdateLifecycle = [
+    'Administrator',
+    'Emergency Coordinator',
+    'Rescue Personnel',
+  ].includes(dbUser.role);
   const canManageInventory = ['Administrator', 'Warehouse Manager'].includes(dbUser.role);
   const canManageFleet = ['Administrator', 'Logistics Operator', 'Emergency Coordinator'].includes(
     dbUser.role,
@@ -383,6 +407,14 @@ export default function App() {
                 {activePage === 'requests' && (
                   <EmergencyRequestsPage
                     canManage={canManageOps}
+                    canReport={canReportIncidents}
+                    canUpdateLifecycle={canUpdateLifecycle}
+                    onRefreshGlobal={() => void loadDashboard()}
+                  />
+                )}
+                {activePage === 'rescue' && (
+                  <RescueTeamsPage
+                    userRole={dbUser.role}
                     onRefreshGlobal={() => void loadDashboard()}
                   />
                 )}
@@ -398,7 +430,10 @@ export default function App() {
                 {activePage === 'routes' && <RouteOptimisationPage canApprove={canManageOps} />}
                 {activePage === 'analytics' && <AnalyticsReportsPage />}
                 {activePage === 'notifications' && (
-                  <NotificationsPage onReadUpdated={() => void loadDashboard()} />
+                  <NotificationsPage
+                    canBroadcast={canManageOps}
+                    onReadUpdated={() => void loadDashboard()}
+                  />
                 )}
                 {activePage === 'users' && <UsersRolesPage currentUser={dbUser} />}
                 {activePage === 'settings' && <SystemSettingsPage />}

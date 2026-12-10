@@ -1,14 +1,40 @@
 import { useEffect, useState } from 'react';
-import { Plus, Cpu, ShieldCheck, XCircle, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import {
+  Plus,
+  Cpu,
+  ShieldCheck,
+  XCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Upload,
+  Sparkles,
+  Clock,
+} from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
-import type { EmergencyRequest } from '../types/resq.ts';
+import type { EmergencyRequest, IncidentAnalysis } from '../types/resq.ts';
 
 interface EmergencyRequestsPageProps {
   canManage: boolean;
+  canReport: boolean;
+  canUpdateLifecycle: boolean;
   onRefreshGlobal: () => void;
 }
 
-export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyRequestsPageProps) {
+const LIFECYCLE_STAGES = [
+  'REPORTED',
+  'VERIFIED',
+  'PRIORITIZED',
+  'ASSIGNED',
+  'RESPONDING',
+  'RESOLVED',
+] as const;
+
+export function EmergencyRequestsPage({
+  canManage,
+  canReport,
+  canUpdateLifecycle,
+  onRefreshGlobal,
+}: EmergencyRequestsPageProps) {
   const [requests, setRequests] = useState<EmergencyRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -17,6 +43,10 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
   const [busyId, setBusyId] = useState<number | null>(null);
   const [approvalTarget, setApprovalTarget] = useState<EmergencyRequest | null>(null);
   const [riskAck, setRiskAck] = useState(false);
+  const [aiPreview, setAiPreview] = useState<IncidentAnalysis | null>(null);
+  const [analyzingDraft, setAnalyzingDraft] = useState(false);
+  const [cardAnalysis, setCardAnalysis] = useState<Record<number, IncidentAnalysis>>({});
+  const [lifecycleNotes, setLifecycleNotes] = useState<Record<number, string>>({});
 
   const [newReq, setNewReq] = useState({
     requesterName: '',
@@ -28,6 +58,7 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
     affectedPeople: '400',
     priority: 'High',
     notes: '',
+    attachmentDataUrl: '' as string,
     items: [
       { itemName: 'Food Packets', category: 'Food Packets', quantityRequired: 300, unit: 'packets' },
       { itemName: 'Drinking Water Bottles', category: 'Drinking Water', quantityRequired: 600, unit: 'bottles' },
@@ -52,6 +83,89 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
     void loadRequests();
   }, []);
 
+  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setError('Only PNG, JPEG, or WebP evidence images are permitted.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Uploaded image must be under 2 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setError(null);
+      setNewReq((prev) => ({ ...prev, attachmentDataUrl: String(reader.result ?? '') }));
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleAnalyzeDraft = async () => {
+    if (!newReq.locationName.trim() || !newReq.notes.trim()) {
+      setError('Enter Location Name and Field Notes before running AI Triage Analysis.');
+      return;
+    }
+    setAnalyzingDraft(true);
+    setError(null);
+    try {
+      const res = await authFetch('/api/ai/analyze-incident', {
+        method: 'POST',
+        body: JSON.stringify({
+          locationName: newReq.locationName,
+          emergencyType: newReq.emergencyType,
+          affectedPeople: Number(newReq.affectedPeople || 100),
+          description: newReq.notes,
+        }),
+      });
+      const j = (await res.json()) as { analysis?: IncidentAnalysis; error?: string };
+      if (!res.ok || !j.analysis) throw new Error(j.error ?? 'AI analysis failed');
+      setAiPreview(j.analysis);
+      setNewReq((prev) => ({
+        ...prev,
+        priority: j.analysis!.severity,
+        emergencyType: j.analysis!.classifiedType,
+        items:
+          j.analysis!.estimatedSupplies.length > 0
+            ? j.analysis!.estimatedSupplies.map((s) => ({
+                itemName: s.category,
+                category: s.category,
+                quantityRequired: s.quantity,
+                unit: s.unit,
+              }))
+            : prev.items,
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to run AI triage analysis');
+    } finally {
+      setAnalyzingDraft(false);
+    }
+  };
+
+  const handleAnalyzeCard = async (req: EmergencyRequest) => {
+    setBusyId(req.id);
+    setError(null);
+    try {
+      const res = await authFetch('/api/ai/analyze-incident', {
+        method: 'POST',
+        body: JSON.stringify({
+          locationName: req.locationName,
+          emergencyType: req.emergencyType,
+          affectedPeople: req.affectedPeople,
+          description: req.notes || `${req.emergencyType} affecting ${req.affectedPeople} residents.`,
+        }),
+      });
+      const j = (await res.json()) as { analysis?: IncidentAnalysis; error?: string };
+      if (!res.ok || !j.analysis) throw new Error(j.error ?? 'Incident AI analysis failed');
+      setCardAnalysis((prev) => ({ ...prev, [req.id]: j.analysis! }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to analyze incident');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -64,16 +178,45 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
           latitude: Number(newReq.latitude),
           longitude: Number(newReq.longitude),
           affectedPeople: Number(newReq.affectedPeople),
+          attachmentDataUrl: newReq.attachmentDataUrl || null,
         }),
       });
       const json = (await res.json()) as { error?: string; request?: EmergencyRequest };
       if (!res.ok) throw new Error(json.error ?? 'Failed to create request');
       setShowCreate(false);
-      setActionMsg(`Created request ${json.request?.requestCode}. Run AI Swarm to generate a coordinated delivery plan.`);
+      setAiPreview(null);
+      setNewReq((prev) => ({ ...prev, notes: '', attachmentDataUrl: '' }));
+      setActionMsg(
+        `Created request ${json.request?.requestCode}. Incident logged at REPORTED lifecycle stage.`,
+      );
       await loadRequests();
       onRefreshGlobal();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Creation failed');
+    }
+  };
+
+  const handleLifecycleChange = async (reqId: number, stage: string) => {
+    setBusyId(reqId);
+    setError(null);
+    try {
+      const res = await authFetch(`/api/requests/${reqId}/lifecycle`, {
+        method: 'POST',
+        body: JSON.stringify({
+          stage,
+          note: lifecycleNotes[reqId] || `Stage updated to ${stage}`,
+        }),
+      });
+      const j = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(j.error ?? 'Lifecycle update failed');
+      setLifecycleNotes((prev) => ({ ...prev, [reqId]: '' }));
+      setActionMsg(`Incident lifecycle advanced to ${stage}.`);
+      await loadRequests();
+      onRefreshGlobal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to advance lifecycle');
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -91,7 +234,9 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
         result?: { deliveryCode: string; mode: string; summary: string };
       };
       if (!res.ok || !json.result) throw new Error(json.error ?? 'Swarm execution failed');
-      setActionMsg(`Swarm (${json.result.mode}) generated plan ${json.result.deliveryCode}. Ready for command approval.`);
+      setActionMsg(
+        `Swarm (${json.result.mode}) generated plan ${json.result.deliveryCode}. Ready for command approval.`,
+      );
       await loadRequests();
       onRefreshGlobal();
     } catch (err) {
@@ -103,7 +248,9 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
 
   const handleApproveDispatch = async () => {
     if (!approvalTarget) return;
-    const planDelivery = approvalTarget.deliveries?.find((d) => d.status === 'Awaiting Approval' || d.status === 'Planned');
+    const planDelivery = approvalTarget.deliveries?.find(
+      (d) => d.status === 'Awaiting Approval' || d.status === 'Planned',
+    );
     setBusyId(approvalTarget.id);
     setError(null);
     try {
@@ -154,10 +301,10 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
         <div>
           <h2 className="text-lg font-semibold text-white">Emergency Relief Request Queue</h2>
           <p className="text-xs text-slate-400 mt-1">
-            Submit relief requests, run multi-agent supply &amp; route planning, and authorize verified convoy dispatches.
+            Report field incidents with photo evidence, run AI triage &amp; supply swarms, track lifecycle progression, and authorize dispatches.
           </p>
         </div>
-        {canManage && (
+        {canReport && (
           <button
             type="button"
             onClick={() => setShowCreate((v) => !v)}
@@ -183,7 +330,7 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
         </div>
       )}
 
-      {showCreate && canManage && (
+      {showCreate && canReport && (
         <form onSubmit={handleCreate} className="bg-[#111827] border border-slate-800 rounded-lg p-5 space-y-4">
           <h3 className="text-sm font-semibold text-white">Submit Field Emergency Request</h3>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -242,6 +389,67 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
               className="px-3 py-2 rounded-md bg-[#0B1120] border border-slate-700 text-xs font-mono text-slate-100"
             />
           </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <textarea
+              rows={3}
+              placeholder="Field situation notes (water depth, stranded residents, blocked bridges)..."
+              value={newReq.notes}
+              onChange={(e) => setNewReq({ ...newReq, notes: e.target.value })}
+              className="px-3 py-2 rounded-md bg-[#0B1120] border border-slate-700 text-xs text-slate-100"
+            />
+            <div className="bg-[#0B1120] border border-slate-700 rounded-md p-3 flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-xs text-slate-300">
+                <span className="flex items-center gap-1.5">
+                  <Upload className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Field Evidence Image (PNG/JPEG/WebP, max 2 MB)</span>
+                </span>
+                {newReq.attachmentDataUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setNewReq((prev) => ({ ...prev, attachmentDataUrl: '' }))}
+                    className="text-red-400 hover:text-red-300 cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={handleImageUpload}
+                className="text-xs text-slate-400"
+              />
+              {newReq.attachmentDataUrl && (
+                <img
+                  src={newReq.attachmentDataUrl}
+                  alt="Field incident preview"
+                  className="h-20 w-36 object-cover rounded border border-slate-700"
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              disabled={analyzingDraft}
+              onClick={() => void handleAnalyzeDraft()}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-xs font-medium text-white cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{analyzingDraft ? 'Analyzing Field Report...' : 'AI Triage & Estimate Supplies'}</span>
+            </button>
+          </div>
+
+          {aiPreview && (
+            <div className="p-3 rounded bg-indigo-950/30 border border-indigo-800/60 text-xs text-indigo-100 space-y-1">
+              <div className="font-semibold text-indigo-300">
+                {aiPreview.mode} · Severity {aiPreview.severity} (Urgency {aiPreview.urgencyScore}/100)
+              </div>
+              <p>{aiPreview.executiveBriefing}</p>
+            </div>
+          )}
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -402,6 +610,10 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
               (d) => d.status === 'Awaiting Approval' || d.status === 'Planned',
             );
             const isCritical = req.priority === 'Critical';
+            const currentStage = req.lifecycleStage || 'REPORTED';
+            const stageIdx = Math.max(0, LIFECYCLE_STAGES.indexOf(currentStage as (typeof LIFECYCLE_STAGES)[number]));
+            const analysis = cardAnalysis[req.id];
+
             return (
               <div
                 key={req.id}
@@ -428,6 +640,8 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
                       <span aria-hidden="true">·</span>
                       <span className="text-slate-200">{req.status}</span>
                       <span aria-hidden="true">·</span>
+                      <span className="font-mono text-sky-400">{currentStage}</span>
+                      <span aria-hidden="true">·</span>
                       <span className="font-mono">{new Date(req.createdAt).toLocaleString()}</span>
                     </div>
                     <h3 className="text-base font-semibold text-white mt-1">
@@ -441,55 +655,144 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
                     </div>
                   </div>
 
-                  {canManage && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={req.priority}
-                        onChange={(e) => void handleUpdatePriority(req.id, e.target.value)}
-                        className="px-2.5 py-1.5 rounded bg-[#0B1120] border border-slate-700 text-xs text-slate-200"
-                      >
-                        <option value="Critical">Critical</option>
-                        <option value="High">High</option>
-                        <option value="Medium">Medium</option>
-                        <option value="Low">Low</option>
-                      </select>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleAnalyzeCard(req)}
+                      disabled={busyId === req.id}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-indigo-300 text-xs font-medium cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>AI Triage</span>
+                    </button>
 
-                      {['Pending', 'Planned'].includes(req.status) && (
-                        <button
-                          type="button"
-                          onClick={() => void handleRunSwarm(req.id)}
-                          disabled={busyId === req.id}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium cursor-pointer"
+                    {canManage && (
+                      <>
+                        <select
+                          value={req.priority}
+                          onChange={(e) => void handleUpdatePriority(req.id, e.target.value)}
+                          className="px-2.5 py-1.5 rounded bg-[#0B1120] border border-slate-700 text-xs text-slate-200"
                         >
-                          <Cpu className="w-3.5 h-3.5" />
-                          <span>{busyId === req.id ? 'Analyzing...' : 'Run AI Swarm'}</span>
-                        </button>
-                      )}
+                          <option value="Critical">Critical</option>
+                          <option value="High">High</option>
+                          <option value="Medium">Medium</option>
+                          <option value="Low">Low</option>
+                        </select>
 
-                      {awaitingApproval && (
-                        <button
-                          type="button"
-                          onClick={() => setApprovalTarget(req)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-                        >
-                          <ShieldCheck className="w-3.5 h-3.5" />
-                          <span>Approve &amp; Dispatch</span>
-                        </button>
-                      )}
+                        {['Pending', 'Planned'].includes(req.status) && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRunSwarm(req.id)}
+                            disabled={busyId === req.id}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium cursor-pointer"
+                          >
+                            <Cpu className="w-3.5 h-3.5" />
+                            <span>{busyId === req.id ? 'Analyzing...' : 'Run AI Swarm'}</span>
+                          </button>
+                        )}
 
-                      {req.status === 'Pending' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleUpdateStatus(req.id, 'Rejected')}
-                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-red-950/70 text-slate-300 hover:text-red-200 text-xs cursor-pointer"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>Reject</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+                        {awaitingApproval && (
+                          <button
+                            type="button"
+                            onClick={() => setApprovalTarget(req)}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            <span>Approve &amp; Dispatch</span>
+                          </button>
+                        )}
+
+                        {req.status === 'Pending' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleUpdateStatus(req.id, 'Rejected')}
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-red-950/70 text-slate-300 hover:text-red-200 text-xs cursor-pointer"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>Reject</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
+
+                {/* Incident Lifecycle Stepper */}
+                <div className="bg-[#0B1120] border border-slate-800/80 rounded p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-slate-300">Incident Lifecycle Stage</span>
+                    {canUpdateLifecycle && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Optional log note..."
+                          value={lifecycleNotes[req.id] ?? ''}
+                          onChange={(e) =>
+                            setLifecycleNotes((prev) => ({ ...prev, [req.id]: e.target.value }))
+                          }
+                          className="px-2 py-1 rounded bg-[#111827] border border-slate-700 text-[11px] text-slate-200 w-44"
+                        />
+                        {LIFECYCLE_STAGES.map((st, idx) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => void handleLifecycleChange(req.id, st)}
+                            className={`px-2 py-1 rounded font-mono text-[10px] cursor-pointer ${
+                              idx === stageIdx
+                                ? 'bg-sky-600 text-white'
+                                : idx < stageIdx
+                                  ? 'bg-emerald-950/60 text-emerald-300 border border-emerald-800/60'
+                                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                            }`}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-6 gap-1.5">
+                    {LIFECYCLE_STAGES.map((st, idx) => (
+                      <div
+                        key={st}
+                        className={`h-1.5 rounded ${
+                          idx < stageIdx
+                            ? 'bg-emerald-500'
+                            : idx === stageIdx
+                              ? 'bg-sky-500'
+                              : 'bg-slate-800'
+                        }`}
+                        title={st}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                {req.attachmentDataUrl && (
+                  <div className="flex items-start gap-3 bg-[#0B1120] border border-slate-800 rounded p-3">
+                    <img
+                      src={req.attachmentDataUrl}
+                      alt={`Evidence for ${req.requestCode}`}
+                      className="h-24 w-36 object-cover rounded border border-slate-700"
+                    />
+                    <div className="text-xs text-slate-400">
+                      <div className="text-slate-200 font-medium">Field Image Attachment</div>
+                      <p className="mt-1">{req.notes}</p>
+                    </div>
+                  </div>
+                )}
+
+                {analysis && (
+                  <div className="bg-indigo-950/30 border border-indigo-800/60 rounded p-3 text-xs space-y-1.5">
+                    <div className="font-semibold text-indigo-300">
+                      {analysis.mode} Briefing · Urgency {analysis.urgencyScore}/100 · {analysis.severity}
+                    </div>
+                    <p className="text-slate-200">{analysis.executiveBriefing}</p>
+                    <div className="text-slate-400">
+                      Risks: {analysis.keyRisks.join(' · ')}
+                    </div>
+                  </div>
+                )}
 
                 {/* Required Supplies Grid */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border-t border-slate-800/80 pt-3">
@@ -508,6 +811,26 @@ export function EmergencyRequestsPage({ canManage, onRefreshGlobal }: EmergencyR
                   <div className="text-xs text-sky-200 bg-[#0B1120] border border-slate-800 rounded p-3">
                     <span className="text-sky-400 font-semibold">Swarm Recommendation: </span>
                     {req.orchestrationSummary}
+                  </div>
+                )}
+
+                {(req.updates ?? []).length > 0 && (
+                  <div className="border-t border-slate-800/80 pt-3 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
+                      <Clock className="w-3 h-3" />
+                      <span>Timeline Log</span>
+                    </div>
+                    <div className="space-y-1">
+                      {req.updates!.slice(-4).map((u) => (
+                        <div key={u.id} className="text-[11px] text-slate-400 flex flex-wrap gap-2">
+                          <span className="font-mono text-sky-400">{u.stage}</span>
+                          <span className="text-slate-200">{u.note}</span>
+                          <span className="font-mono text-slate-500">
+                            ({u.authorRole} · {new Date(u.createdAt).toLocaleTimeString()})
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>

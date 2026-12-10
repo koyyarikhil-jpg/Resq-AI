@@ -12,20 +12,61 @@ import {
   disasters,
   drivers,
   emergencyRequests,
+  incidentUpdates,
   inventory,
   inventoryTransactions,
   notifications,
   requestItems,
+  rescueAssignments,
+  rescueTeams,
   roles,
+  shelters,
   users,
   vehicles,
+  volunteers,
   warehouses,
 } from '../src/db/schema.ts';
 import { requireAuth, requireRole, type AppRole, type AuthRequest } from '../src/middleware/auth.ts';
-import { runAgentSwarmForRequest, type AllocationPlanItem } from './agents/swarm.ts';
+import {
+  analyzeIncidentWithGemini,
+  runAgentSwarmForRequest,
+  type AllocationPlanItem,
+} from './agents/swarm.ts';
 import { ensureSeedData } from './seed.ts';
 import { fetchWeatherForCoordinates, isLiveWeatherConfigured } from './weather.ts';
 import { broadcastEvent, getActiveClientCount } from './ws.ts';
+
+const LIFECYCLE_STAGES = [
+  'REPORTED',
+  'VERIFIED',
+  'PRIORITIZED',
+  'ASSIGNED',
+  'RESPONDING',
+  'RESOLVED',
+] as const;
+
+function parsePositiveIntId(raw: string | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw.trim())) return null;
+  const n = Number(raw.trim());
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function validateImageDataUrl(dataUrl: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (dataUrl === undefined || dataUrl === null || dataUrl === '') {
+    return { ok: true, value: null };
+  }
+  if (typeof dataUrl !== 'string') {
+    return { ok: false, error: 'Invalid attachment format' };
+  }
+  if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(dataUrl)) {
+    return { ok: false, error: 'Attachment must be a valid PNG, JPEG, or WebP image' };
+  }
+  // ~2MB binary image ~= 2.75MB base64
+  if (dataUrl.length > 2_800_000) {
+    return { ok: false, error: 'Attachment exceeds maximum 2 MB image size limit' };
+  }
+  return { ok: true, value: dataUrl };
+}
 
 function computeInventoryStatus(available: number, reserved: number, minLevel: number): string {
   const free = available - reserved;
@@ -66,7 +107,49 @@ export function createApiRouter(): Router {
   router.use(apiLimiter);
 
   router.get('/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'RESQ AI Command API' });
+    res.json({
+      status: 'ok',
+      service: 'RESQ AI Command API',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  router.get('/openapi.json', (_req, res) => {
+    res.json({
+      openapi: '3.1.0',
+      info: {
+        title: 'RESQ AI Emergency Operations & Logistics API',
+        version: '2.0.0',
+        description:
+          'Authenticated REST API for disaster monitoring, incident lifecycle, 6-agent Gemini swarm orchestration, atomic supply dispatch, rescue teams, shelters, and fleet tracking.',
+      },
+      components: {
+        securitySchemes: {
+          bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'Firebase JWT' },
+        },
+      },
+      security: [{ bearerAuth: [] }],
+      paths: {
+        '/api/health': { get: { summary: 'Service health check', security: [] } },
+        '/api/dashboard': { get: { summary: 'Command centre KPIs, charts, and active feeds' } },
+        '/api/disasters': { get: { summary: 'List disaster events' }, post: { summary: 'Issue disaster alert' } },
+        '/api/requests': { get: { summary: 'List emergency requests with lifecycle updates' }, post: { summary: 'Submit emergency request with optional image' } },
+        '/api/requests/{id}/lifecycle': { post: { summary: 'Advance incident lifecycle stage (REPORTED -> RESOLVED)' } },
+        '/api/requests/{id}/run-swarm': { post: { summary: 'Execute 6-agent AI supply & route swarm' } },
+        '/api/requests/{id}/approve-dispatch': { post: { summary: 'Human command approval & atomic inventory lock' } },
+        '/api/ai/analyze-incident': { post: { summary: 'Structured Gemini incident triage analysis' } },
+        '/api/rescue': { get: { summary: 'List rescue teams, volunteers, and assignments' } },
+        '/api/rescue/teams': { post: { summary: 'Register rescue team' } },
+        '/api/rescue/volunteers': { post: { summary: 'Register volunteer' } },
+        '/api/rescue/assign': { post: { summary: 'Assign rescue team to emergency incident' } },
+        '/api/rescue/assignments/{id}': { patch: { summary: 'Update rescue mission progress' } },
+        '/api/shelters': { get: { summary: 'List emergency shelters' }, post: { summary: 'Create shelter' } },
+        '/api/shelters/{id}': { patch: { summary: 'Update shelter occupancy & status' } },
+        '/api/announcements': { post: { summary: 'Broadcast real-time operational announcement' } },
+        '/api/map/snapshot': { get: { summary: 'Geospatial operational snapshot' } },
+        '/api/reports/export.csv': { get: { summary: 'Download CSV operations report' } },
+      },
+    });
   });
 
   // Protected routes below
@@ -131,6 +214,8 @@ export function createApiRouter(): Router {
         agentRows,
         notifRows,
         auditRows,
+        shelterRows,
+        teamRows,
       ] = await Promise.all([
         db.select().from(disasters).orderBy(desc(disasters.createdAt)),
         db.select().from(affectedLocations),
@@ -141,6 +226,8 @@ export function createApiRouter(): Router {
         db.select().from(aiAgents).orderBy(aiAgents.id),
         db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(10),
         db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(12),
+        db.select().from(shelters),
+        db.select().from(rescueTeams),
       ]);
 
       const activeEmergencies = disasterRows.filter(
@@ -182,6 +269,9 @@ export function createApiRouter(): Router {
         }),
       );
 
+      const totalShelterCapacity = shelterRows.reduce((s, sh) => s + sh.capacity, 0);
+      const totalShelterOccupied = shelterRows.reduce((s, sh) => s + sh.occupied, 0);
+
       res.json({
         kpis: {
           activeEmergencies,
@@ -193,6 +283,10 @@ export function createApiRouter(): Router {
           successfulDeliveries,
           activeAgents: agentRows.filter((a) => a.status !== 'Error').length,
           totalAgents: agentRows.length,
+          activeRescueTeams: teamRows.filter((t) => t.status === 'Assigned' || t.status === 'Responding').length,
+          totalRescueTeams: teamRows.length,
+          shelterOccupancyPct:
+            totalShelterCapacity > 0 ? Math.round((totalShelterOccupied / totalShelterCapacity) * 100) : 0,
         },
         supplyByCategory: Array.from(categoryTotals.values()),
         priorityBreakdown,
@@ -341,7 +435,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Emergency Coordinator']),
     async (req: AuthRequest, res) => {
       try {
-        const id = Number(req.params['id']);
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid disaster ID' });
+          return;
+        }
         const { status, severity } = req.body as { status?: string; severity?: string };
         const updated = await db
           .update(disasters)
@@ -371,7 +469,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Emergency Coordinator']),
     async (req: AuthRequest, res) => {
       try {
-        const id = Number(req.params['id']);
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid disaster ID' });
+          return;
+        }
         const existing = await db.select().from(disasters).where(eq(disasters.id, id)).limit(1);
         if (existing.length === 0) {
           res.status(404).json({ error: 'Disaster not found' });
@@ -409,15 +511,19 @@ export function createApiRouter(): Router {
   // Emergency Requests
   router.get('/requests', async (_req, res) => {
     try {
-      const [reqs, items, delivs, routes, vehs] = await Promise.all([
+      const [reqs, items, delivs, routes, vehs, updates, assignments, teams] = await Promise.all([
         db.select().from(emergencyRequests).orderBy(desc(emergencyRequests.createdAt)),
         db.select().from(requestItems),
         db.select().from(deliveries),
         db.select().from(deliveryRoutes),
         db.select().from(vehicles),
+        db.select().from(incidentUpdates).orderBy(incidentUpdates.createdAt),
+        db.select().from(rescueAssignments),
+        db.select().from(rescueTeams),
       ]);
 
       const vehicleMap = new Map(vehs.map((v) => [v.id, v]));
+      const teamMap = new Map(teams.map((t) => [t.id, t]));
       res.json({
         requests: reqs.map((r) => {
           const reqDeliveries = delivs
@@ -427,10 +533,18 @@ export function createApiRouter(): Router {
               vehicle: d.vehicleId ? vehicleMap.get(d.vehicleId) ?? null : null,
               routes: routes.filter((rt) => rt.deliveryId === d.id),
             }));
+          const reqAssignments = assignments
+            .filter((a) => a.requestId === r.id)
+            .map((a) => ({
+              ...a,
+              team: teamMap.get(a.teamId) ?? null,
+            }));
           return {
             ...r,
             items: items.filter((i) => i.requestId === r.id),
             deliveries: reqDeliveries,
+            updates: updates.filter((u) => u.requestId === r.id),
+            assignments: reqAssignments,
           };
         }),
       });
@@ -442,7 +556,7 @@ export function createApiRouter(): Router {
 
   router.post(
     '/requests',
-    requireRole(['Administrator', 'Emergency Coordinator']),
+    requireRole(['Administrator', 'Emergency Coordinator', 'Volunteer', 'Regular User']),
     async (req: AuthRequest, res) => {
       try {
         const body = req.body as {
@@ -456,6 +570,7 @@ export function createApiRouter(): Router {
           priority?: string;
           disasterId?: number | null;
           notes?: string;
+          attachmentDataUrl?: string | null;
           items?: Array<{ itemName: string; category: string; quantityRequired: number; unit: string }>;
         };
 
@@ -468,6 +583,12 @@ export function createApiRouter(): Router {
           body.items.length === 0
         ) {
           res.status(400).json({ error: 'Requester, organization, location, type, and at least one supply item are required' });
+          return;
+        }
+
+        const imgCheck = validateImageDataUrl(body.attachmentDataUrl);
+        if (!imgCheck.ok) {
+          res.status(400).json({ error: imgCheck.error });
           return;
         }
 
@@ -506,7 +627,9 @@ export function createApiRouter(): Router {
               affectedPeople: Math.max(1, Number(body.affectedPeople ?? 100)),
               priority: body.priority ?? 'High',
               status: 'Pending',
+              lifecycleStage: 'REPORTED',
               notes: (body.notes ?? '').trim(),
+              attachmentDataUrl: imgCheck.value,
             })
             .returning();
 
@@ -521,6 +644,14 @@ export function createApiRouter(): Router {
               unit: it.unit || 'units',
             })),
           );
+
+          await tx.insert(incidentUpdates).values({
+            requestId: reqRow.id,
+            stage: 'REPORTED',
+            authorEmail: req.dbUser!.email,
+            authorRole: req.dbUser!.role,
+            note: reqRow.notes || `Incident reported for ${reqRow.locationName} (${reqRow.affectedPeople} affected).`,
+          });
 
           await tx.insert(notifications).values({
             type: 'Emergency',
@@ -552,12 +683,123 @@ export function createApiRouter(): Router {
     },
   );
 
+  router.post(
+    '/requests/:id/lifecycle',
+    requireRole(['Administrator', 'Emergency Coordinator', 'Rescue Personnel']),
+    async (req: AuthRequest, res) => {
+      try {
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid request ID' });
+          return;
+        }
+        const { stage, note } = req.body as { stage?: string; note?: string };
+        if (!stage || !(LIFECYCLE_STAGES as readonly string[]).includes(stage)) {
+          res.status(400).json({
+            error: `Invalid lifecycle stage. Expected one of: ${LIFECYCLE_STAGES.join(', ')}`,
+          });
+          return;
+        }
+
+        const result = await db.transaction(async (tx) => {
+          const existing = await tx
+            .select()
+            .from(emergencyRequests)
+            .where(eq(emergencyRequests.id, id))
+            .limit(1);
+          if (existing.length === 0) return null;
+
+          const curr = existing[0];
+          const nextStatus =
+            stage === 'RESOLVED'
+              ? 'Delivered'
+              : stage === 'RESPONDING' && curr.status === 'Pending'
+                ? 'In Transit'
+                : curr.status;
+
+          const updated = await tx
+            .update(emergencyRequests)
+            .set({
+              lifecycleStage: stage,
+              status: nextStatus,
+              updatedAt: new Date(),
+            })
+            .where(eq(emergencyRequests.id, id))
+            .returning();
+
+          const entry = await tx
+            .insert(incidentUpdates)
+            .values({
+              requestId: id,
+              stage,
+              authorEmail: req.dbUser!.email,
+              authorRole: req.dbUser!.role,
+              note: (note ?? '').trim() || `Stage updated to ${stage}.`,
+            })
+            .returning();
+
+          await tx.insert(auditLogs).values({
+            userId: req.dbUser!.id,
+            userEmail: req.dbUser!.email,
+            userRole: req.dbUser!.role,
+            action: 'INCIDENT_LIFECYCLE_UPDATE',
+            entityType: 'EmergencyRequest',
+            entityId: curr.requestCode,
+            details: `Moved lifecycle ${curr.lifecycleStage} -> ${stage}`,
+          });
+
+          return { request: updated[0], update: entry[0] };
+        });
+
+        if (!result) {
+          res.status(404).json({ error: 'Emergency request not found' });
+          return;
+        }
+
+        broadcastEvent('incident:lifecycle', result);
+        res.json(result);
+      } catch (err) {
+        console.error('Lifecycle update error:', err);
+        res.status(500).json({ error: 'Failed to update incident lifecycle' });
+      }
+    },
+  );
+
+  router.post('/ai/analyze-incident', async (req: AuthRequest, res) => {
+    try {
+      const { description, locationName, emergencyType, affectedPeople } = req.body as {
+        description?: string;
+        locationName?: string;
+        emergencyType?: string;
+        affectedPeople?: number;
+      };
+      if (!description || !locationName) {
+        res.status(400).json({ error: 'Description and locationName are required for triage analysis' });
+        return;
+      }
+      const analysis = await analyzeIncidentWithGemini({
+        description: description.trim().slice(0, 2000),
+        locationName: locationName.trim().slice(0, 200),
+        emergencyType,
+        affectedPeople,
+      });
+      res.json({ analysis });
+    } catch (err) {
+      console.error('AI incident analysis error:', err);
+      res.status(500).json({ error: 'Failed to analyze emergency incident' });
+    }
+  });
+
   router.patch(
     '/requests/:id',
     requireRole(['Administrator', 'Emergency Coordinator']),
     async (req: AuthRequest, res) => {
       try {
-        const id = Number(req.params['id']);
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid request ID' });
+          return;
+        }
         const { priority, status, notes } = req.body as {
           priority?: string;
           status?: string;
@@ -604,7 +846,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Emergency Coordinator']),
     async (req: AuthRequest, res) => {
       try {
-        const id = Number(req.params['id']);
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid request ID' });
+          return;
+        }
         const { preferGemini } = req.body as { preferGemini?: boolean };
         const result = await runAgentSwarmForRequest(
           id,
@@ -627,7 +873,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Emergency Coordinator']),
     async (req: AuthRequest, res) => {
       try {
-        const requestId = Number(req.params['id']);
+        const requestId = parsePositiveIntId(req.params['id']);
+        if (!requestId) {
+          res.status(400).json({ error: 'Invalid request ID' });
+          return;
+        }
         const { deliveryId, vehicleId, routeId, riskAcknowledged } = req.body as {
           deliveryId?: number;
           vehicleId?: number;
@@ -1219,7 +1469,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Warehouse Manager']),
     async (req: AuthRequest, res) => {
       try {
-        const id = Number(req.params['id']);
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid inventory ID' });
+          return;
+        }
         const { availableQuantity, minimumStockLevel, notes } = req.body as {
           availableQuantity?: number;
           minimumStockLevel?: number;
@@ -1287,7 +1541,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Warehouse Manager']),
     async (req: AuthRequest, res) => {
       try {
-        const id = Number(req.params['id']);
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid inventory ID' });
+          return;
+        }
         const existing = await db.select().from(inventory).where(eq(inventory.id, id)).limit(1);
         if (existing.length === 0) {
           res.status(404).json({ error: 'Inventory item not found' });
@@ -1404,7 +1662,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Logistics Operator', 'Emergency Coordinator']),
     async (req: AuthRequest, res) => {
       try {
-        const id = Number(req.params['id']);
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid vehicle ID' });
+          return;
+        }
         const { status, gpsMode } = req.body as { status?: string; gpsMode?: string };
         const updated = await db
           .update(vehicles)
@@ -1463,7 +1725,11 @@ export function createApiRouter(): Router {
     requireRole(['Administrator', 'Emergency Coordinator']),
     async (req: AuthRequest, res) => {
       try {
-        const deliveryId = Number(req.params['id']);
+        const deliveryId = parsePositiveIntId(req.params['id']);
+        if (!deliveryId) {
+          res.status(400).json({ error: 'Invalid delivery ID' });
+          return;
+        }
         const { routeId } = req.body as { routeId?: number };
         if (!routeId) {
           res.status(400).json({ error: 'routeId is required' });
@@ -1531,16 +1797,412 @@ export function createApiRouter(): Router {
     }
   });
 
+  // Rescue Teams, Volunteers & Assignments
+  router.get('/rescue', async (_req, res) => {
+    try {
+      const [teamRows, volRows, assignRows, reqRows] = await Promise.all([
+        db.select().from(rescueTeams).orderBy(rescueTeams.id),
+        db.select().from(volunteers).orderBy(desc(volunteers.createdAt)),
+        db.select().from(rescueAssignments).orderBy(desc(rescueAssignments.updatedAt)),
+        db.select().from(emergencyRequests).orderBy(desc(emergencyRequests.createdAt)),
+      ]);
+      const tMap = new Map(teamRows.map((t) => [t.id, t]));
+      const rMap = new Map(reqRows.map((r) => [r.id, r]));
+      res.json({
+        teams: teamRows,
+        volunteers: volRows.map((v) => ({
+          ...v,
+          team: v.teamId ? tMap.get(v.teamId) ?? null : null,
+        })),
+        assignments: assignRows.map((a) => ({
+          ...a,
+          team: tMap.get(a.teamId) ?? null,
+          request: rMap.get(a.requestId) ?? null,
+        })),
+        requests: reqRows,
+      });
+    } catch (err) {
+      console.error('Rescue fetch error:', err);
+      res.status(500).json({ error: 'Failed to load rescue coordination data' });
+    }
+  });
+
+  router.post(
+    '/rescue/teams',
+    requireRole(['Administrator', 'Emergency Coordinator']),
+    async (req: AuthRequest, res) => {
+      try {
+        const body = req.body as {
+          teamCode?: string;
+          name?: string;
+          specialization?: string;
+          qualifications?: string;
+          memberCount?: number;
+          baseRegion?: string;
+          contactPhone?: string;
+        };
+        if (!body.teamCode || !body.name || !body.specialization || !body.baseRegion) {
+          res.status(400).json({ error: 'Team code, name, specialization, and base region are required' });
+          return;
+        }
+        const inserted = await db
+          .insert(rescueTeams)
+          .values({
+            teamCode: body.teamCode.trim().toUpperCase(),
+            name: body.name.trim(),
+            specialization: body.specialization.trim(),
+            qualifications: body.qualifications?.trim() || 'Standard Field Search & First Aid',
+            memberCount: Math.max(2, Number(body.memberCount ?? 6)),
+            baseRegion: body.baseRegion.trim(),
+            status: 'Available',
+            contactPhone: body.contactPhone?.trim() || '+91-98400-10000',
+          })
+          .returning();
+
+        await db.insert(auditLogs).values({
+          userId: req.dbUser!.id,
+          userEmail: req.dbUser!.email,
+          userRole: req.dbUser!.role,
+          action: 'REGISTER_RESCUE_TEAM',
+          entityType: 'RescueTeam',
+          entityId: inserted[0].teamCode,
+          details: `Registered rescue squad ${inserted[0].name} (${inserted[0].specialization})`,
+        });
+
+        broadcastEvent('rescue:updated', { team: inserted[0] });
+        res.status(201).json({ team: inserted[0] });
+      } catch (err) {
+        console.error('Create rescue team error:', err);
+        res.status(500).json({ error: 'Failed to register rescue team' });
+      }
+    },
+  );
+
+  router.post(
+    '/rescue/volunteers',
+    requireRole(['Administrator', 'Emergency Coordinator', 'Volunteer']),
+    async (req: AuthRequest, res) => {
+      try {
+        const body = req.body as {
+          fullName?: string;
+          email?: string;
+          phone?: string;
+          skills?: string;
+          region?: string;
+          teamId?: number | null;
+        };
+        if (!body.fullName || !body.skills || !body.region) {
+          res.status(400).json({ error: 'Full name, skills, and region are required' });
+          return;
+        }
+        const inserted = await db
+          .insert(volunteers)
+          .values({
+            fullName: body.fullName.trim(),
+            email: body.email?.trim() || req.dbUser!.email,
+            phone: body.phone?.trim() || '+91-98400-20000',
+            skills: body.skills.trim(),
+            region: body.region.trim(),
+            teamId: body.teamId ? Number(body.teamId) : null,
+            availability: body.teamId ? 'Deployed' : 'Available',
+          })
+          .returning();
+
+        broadcastEvent('rescue:updated', { volunteer: inserted[0] });
+        res.status(201).json({ volunteer: inserted[0] });
+      } catch (err) {
+        console.error('Create volunteer error:', err);
+        res.status(500).json({ error: 'Failed to register volunteer' });
+      }
+    },
+  );
+
+  router.post(
+    '/rescue/assign',
+    requireRole(['Administrator', 'Emergency Coordinator']),
+    async (req: AuthRequest, res) => {
+      try {
+        const { teamId, requestId, missionTitle, notes } = req.body as {
+          teamId?: number;
+          requestId?: number;
+          missionTitle?: string;
+          notes?: string;
+        };
+        if (!teamId || !requestId || !missionTitle) {
+          res.status(400).json({ error: 'teamId, requestId, and missionTitle are required' });
+          return;
+        }
+
+        const assignment = await db.transaction(async (tx) => {
+          const teamRows = await tx.select().from(rescueTeams).where(eq(rescueTeams.id, Number(teamId))).limit(1);
+          const reqRows = await tx
+            .select()
+            .from(emergencyRequests)
+            .where(eq(emergencyRequests.id, Number(requestId)))
+            .limit(1);
+          if (teamRows.length === 0 || reqRows.length === 0) {
+            throw new Error('Selected rescue team or emergency request not found');
+          }
+
+          await tx
+            .update(rescueTeams)
+            .set({ status: 'Assigned', updatedAt: new Date() })
+            .where(eq(rescueTeams.id, teamRows[0].id));
+
+          if (['REPORTED', 'VERIFIED', 'PRIORITIZED'].includes(reqRows[0].lifecycleStage)) {
+            await tx
+              .update(emergencyRequests)
+              .set({ lifecycleStage: 'ASSIGNED', updatedAt: new Date() })
+              .where(eq(emergencyRequests.id, reqRows[0].id));
+          }
+
+          const inserted = await tx
+            .insert(rescueAssignments)
+            .values({
+              teamId: teamRows[0].id,
+              requestId: reqRows[0].id,
+              missionTitle: missionTitle.trim(),
+              taskProgress: 'Assigned',
+              progressPct: 15,
+              assignedBy: req.dbUser!.email,
+              notes: (notes ?? '').trim(),
+            })
+            .returning();
+
+          await tx.insert(incidentUpdates).values({
+            requestId: reqRows[0].id,
+            stage: 'ASSIGNED',
+            authorEmail: req.dbUser!.email,
+            authorRole: req.dbUser!.role,
+            note: `Assigned ${teamRows[0].name} (${teamRows[0].teamCode}) — ${missionTitle.trim()}`,
+          });
+
+          await tx.insert(notifications).values({
+            type: 'Emergency',
+            severity: 'Info',
+            title: `Rescue Team Assigned · ${teamRows[0].teamCode}`,
+            message: `${teamRows[0].name} deployed to ${reqRows[0].locationName} (${reqRows[0].requestCode}).`,
+            relatedEntityId: reqRows[0].requestCode,
+          });
+
+          await tx.insert(auditLogs).values({
+            userId: req.dbUser!.id,
+            userEmail: req.dbUser!.email,
+            userRole: req.dbUser!.role,
+            action: 'ASSIGN_RESCUE_TEAM',
+            entityType: 'RescueAssignment',
+            entityId: `${teamRows[0].teamCode}->${reqRows[0].requestCode}`,
+            details: `Dispatched ${teamRows[0].name} on mission: ${missionTitle.trim()}`,
+          });
+
+          return inserted[0];
+        });
+
+        broadcastEvent('rescue:updated', { assignment });
+        res.status(201).json({ assignment });
+      } catch (err) {
+        console.error('Rescue assign error:', err);
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to assign rescue team',
+        });
+      }
+    },
+  );
+
+  router.patch(
+    '/rescue/assignments/:id',
+    requireRole(['Administrator', 'Emergency Coordinator', 'Rescue Personnel']),
+    async (req: AuthRequest, res) => {
+      try {
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid assignment ID' });
+          return;
+        }
+        const { taskProgress, progressPct, notes } = req.body as {
+          taskProgress?: string;
+          progressPct?: number;
+          notes?: string;
+        };
+
+        const updated = await db.transaction(async (tx) => {
+          const existing = await tx
+            .select()
+            .from(rescueAssignments)
+            .where(eq(rescueAssignments.id, id))
+            .limit(1);
+          if (existing.length === 0) return null;
+
+          const curr = existing[0];
+          const nextProg = taskProgress ?? curr.taskProgress;
+          const nextPct =
+            progressPct !== undefined
+              ? Math.min(100, Math.max(0, Number(progressPct)))
+              : nextProg === 'Completed'
+                ? 100
+                : nextProg === 'On Site'
+                  ? 65
+                  : nextProg === 'En Route'
+                    ? 35
+                    : curr.progressPct;
+
+          const rows = await tx
+            .update(rescueAssignments)
+            .set({
+              taskProgress: nextProg,
+              progressPct: nextPct,
+              ...(notes !== undefined ? { notes: notes.trim() } : {}),
+              updatedAt: new Date(),
+            })
+            .where(eq(rescueAssignments.id, id))
+            .returning();
+
+          if (nextProg === 'Completed') {
+            await tx
+              .update(rescueTeams)
+              .set({ status: 'Available', updatedAt: new Date() })
+              .where(eq(rescueTeams.id, curr.teamId));
+            await tx.insert(incidentUpdates).values({
+              requestId: curr.requestId,
+              stage: 'RESPONDING',
+              authorEmail: req.dbUser!.email,
+              authorRole: req.dbUser!.role,
+              note: `Field rescue mission "${curr.missionTitle}" completed.`,
+            });
+          } else if (nextProg === 'On Site' || nextProg === 'En Route') {
+            await tx
+              .update(rescueTeams)
+              .set({ status: 'Responding', updatedAt: new Date() })
+              .where(eq(rescueTeams.id, curr.teamId));
+          }
+
+          return rows[0];
+        });
+
+        if (!updated) {
+          res.status(404).json({ error: 'Rescue assignment not found' });
+          return;
+        }
+        broadcastEvent('rescue:updated', { assignment: updated });
+        res.json({ assignment: updated });
+      } catch (err) {
+        console.error('Update rescue assignment error:', err);
+        res.status(500).json({ error: 'Failed to update rescue assignment' });
+      }
+    },
+  );
+
+  // Emergency Shelters
+  router.get('/shelters', async (_req, res) => {
+    try {
+      const rows = await db.select().from(shelters).orderBy(shelters.id);
+      res.json({ shelters: rows });
+    } catch (err) {
+      console.error('Shelters fetch error:', err);
+      res.status(500).json({ error: 'Failed to load shelters' });
+    }
+  });
+
+  router.post(
+    '/shelters',
+    requireRole(['Administrator', 'Emergency Coordinator']),
+    async (req: AuthRequest, res) => {
+      try {
+        const body = req.body as {
+          code?: string;
+          name?: string;
+          region?: string;
+          latitude?: number;
+          longitude?: number;
+          capacity?: number;
+          facilities?: string;
+        };
+        if (!body.code || !body.name || !body.region) {
+          res.status(400).json({ error: 'Shelter code, name, and region are required' });
+          return;
+        }
+        const inserted = await db
+          .insert(shelters)
+          .values({
+            code: body.code.trim().toUpperCase(),
+            name: body.name.trim(),
+            region: body.region.trim(),
+            latitude: Number(body.latitude ?? 13.05),
+            longitude: Number(body.longitude ?? 80.12),
+            capacity: Math.max(20, Number(body.capacity ?? 250)),
+            occupied: 0,
+            status: 'Open',
+            facilities: body.facilities?.trim() || 'Medical Bay · Drinking Water · Power Backup',
+          })
+          .returning();
+
+        broadcastEvent('rescue:updated', { shelter: inserted[0] });
+        res.status(201).json({ shelter: inserted[0] });
+      } catch (err) {
+        console.error('Create shelter error:', err);
+        res.status(500).json({ error: 'Failed to create shelter' });
+      }
+    },
+  );
+
+  router.patch(
+    '/shelters/:id',
+    requireRole(['Administrator', 'Emergency Coordinator', 'Volunteer', 'Rescue Personnel']),
+    async (req: AuthRequest, res) => {
+      try {
+        const id = parsePositiveIntId(req.params['id']);
+        if (!id) {
+          res.status(400).json({ error: 'Invalid shelter ID' });
+          return;
+        }
+        const existing = await db.select().from(shelters).where(eq(shelters.id, id)).limit(1);
+        if (existing.length === 0) {
+          res.status(404).json({ error: 'Shelter not found' });
+          return;
+        }
+        const curr = existing[0];
+        const { occupied, status } = req.body as { occupied?: number; status?: string };
+        const nextOcc =
+          occupied !== undefined ? Math.max(0, Math.min(curr.capacity, Number(occupied))) : curr.occupied;
+        const autoStatus =
+          status ??
+          (nextOcc >= curr.capacity
+            ? 'Full'
+            : nextOcc >= Math.floor(curr.capacity * 0.75)
+              ? 'Near Capacity'
+              : 'Open');
+
+        const updated = await db
+          .update(shelters)
+          .set({
+            occupied: nextOcc,
+            status: autoStatus,
+            updatedAt: new Date(),
+          })
+          .where(eq(shelters.id, id))
+          .returning();
+
+        broadcastEvent('rescue:updated', { shelter: updated[0] });
+        res.json({ shelter: updated[0] });
+      } catch (err) {
+        console.error('Update shelter error:', err);
+        res.status(500).json({ error: 'Failed to update shelter occupancy' });
+      }
+    },
+  );
+
   // Map Snapshot
   router.get('/map/snapshot', async (_req, res) => {
     try {
-      const [disRows, reqRows, whRows, vehRows, dlvRows, routeRows] = await Promise.all([
+      const [disRows, reqRows, whRows, vehRows, dlvRows, routeRows, shelterRows, teamRows] = await Promise.all([
         db.select().from(disasters),
         db.select().from(emergencyRequests),
         db.select().from(warehouses),
         db.select().from(vehicles),
         db.select().from(deliveries),
         db.select().from(deliveryRoutes),
+        db.select().from(shelters),
+        db.select().from(rescueTeams),
       ]);
       res.json({
         disasters: disRows,
@@ -1549,6 +2211,8 @@ export function createApiRouter(): Router {
         vehicles: vehRows,
         deliveries: dlvRows,
         routes: routeRows,
+        shelters: shelterRows,
+        rescueTeams: teamRows,
       });
     } catch (err) {
       console.error('Map snapshot error:', err);
@@ -1697,6 +2361,50 @@ export function createApiRouter(): Router {
     }
   });
 
+  router.post(
+    '/announcements',
+    requireRole(['Administrator', 'Emergency Coordinator']),
+    async (req: AuthRequest, res) => {
+      try {
+        const { title, message, severity } = req.body as {
+          title?: string;
+          message?: string;
+          severity?: 'Info' | 'Warning' | 'Critical' | 'Success';
+        };
+        if (!title || !message) {
+          res.status(400).json({ error: 'Announcement title and message are required' });
+          return;
+        }
+        const inserted = await db
+          .insert(notifications)
+          .values({
+            type: 'Emergency',
+            severity: severity ?? 'Warning',
+            title: `Broadcast · ${title.trim()}`,
+            message: `${message.trim()} (Issued by ${req.dbUser!.fullName})`,
+            relatedEntityId: 'CMD-BROADCAST',
+          })
+          .returning();
+
+        await db.insert(auditLogs).values({
+          userId: req.dbUser!.id,
+          userEmail: req.dbUser!.email,
+          userRole: req.dbUser!.role,
+          action: 'COMMAND_BROADCAST',
+          entityType: 'Announcement',
+          entityId: String(inserted[0].id),
+          details: `Broadcasted alert: ${title.trim()}`,
+        });
+
+        broadcastEvent('announcement', inserted[0]);
+        res.status(201).json({ notification: inserted[0] });
+      } catch (err) {
+        console.error('Announcement broadcast error:', err);
+        res.status(500).json({ error: 'Failed to broadcast command announcement' });
+      }
+    },
+  );
+
   // Users, Roles & Audit Logs
   router.get('/roles', async (_req, res) => {
     try {
@@ -1723,13 +2431,20 @@ export function createApiRouter(): Router {
     requireRole(['Administrator']),
     async (req: AuthRequest, res) => {
       try {
-        const targetId = Number(req.params['id']);
+        const targetId = parsePositiveIntId(req.params['id']);
+        if (!targetId) {
+          res.status(400).json({ error: 'Invalid user ID' });
+          return;
+        }
         const { role, status } = req.body as { role?: AppRole; status?: string };
         const validRoles: AppRole[] = [
           'Administrator',
           'Emergency Coordinator',
           'Warehouse Manager',
           'Logistics Operator',
+          'Rescue Personnel',
+          'Volunteer',
+          'Regular User',
         ];
         if (role && !validRoles.includes(role)) {
           res.status(400).json({ error: 'Invalid role specified' });

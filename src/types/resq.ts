@@ -2,7 +2,10 @@ export type AppRole =
   | 'Administrator'
   | 'Emergency Coordinator'
   | 'Warehouse Manager'
-  | 'Logistics Operator';
+  | 'Logistics Operator'
+  | 'Rescue Personnel'
+  | 'Volunteer'
+  | 'Regular User';
 
 export type PageId =
   | 'dashboard'
@@ -10,6 +13,7 @@ export type PageId =
   | 'map'
   | 'agents'
   | 'requests'
+  | 'rescue'
   | 'inventory'
   | 'warehouses'
   | 'vehicles'
@@ -167,6 +171,82 @@ export interface Delivery {
   }>;
 }
 
+export interface IncidentUpdate {
+  id: number;
+  requestId: number;
+  stage: string;
+  authorEmail: string;
+  authorRole: string;
+  note: string;
+  createdAt: string;
+}
+
+export interface RescueTeam {
+  id: number;
+  teamCode: string;
+  name: string;
+  specialization: string;
+  qualifications: string;
+  memberCount: number;
+  baseRegion: string;
+  status: string;
+  contactPhone: string;
+  updatedAt: string;
+}
+
+export interface Volunteer {
+  id: number;
+  fullName: string;
+  email: string;
+  phone: string;
+  skills: string;
+  region: string;
+  teamId: number | null;
+  availability: string;
+  createdAt: string;
+  team?: RescueTeam | null;
+}
+
+export interface RescueAssignment {
+  id: number;
+  teamId: number;
+  requestId: number;
+  missionTitle: string;
+  taskProgress: string;
+  progressPct: number;
+  assignedBy: string;
+  notes: string;
+  assignedAt: string;
+  updatedAt: string;
+  team?: RescueTeam | null;
+  request?: EmergencyRequest | null;
+}
+
+export interface Shelter {
+  id: number;
+  code: string;
+  name: string;
+  region: string;
+  latitude: number;
+  longitude: number;
+  capacity: number;
+  occupied: number;
+  status: string;
+  facilities: string;
+  updatedAt: string;
+}
+
+export interface IncidentAnalysis {
+  mode: 'Gemini AI' | 'Deterministic Rule Engine';
+  classifiedType: string;
+  severity: 'Critical' | 'High' | 'Medium' | 'Low';
+  urgencyScore: number;
+  estimatedSupplies: Array<{ category: string; quantity: number; unit: string }>;
+  keyRisks: string[];
+  recommendedActions: string[];
+  executiveBriefing: string;
+}
+
 export interface EmergencyRequest {
   id: number;
   requestCode: string;
@@ -180,11 +260,15 @@ export interface EmergencyRequest {
   affectedPeople: number;
   priority: 'Critical' | 'High' | 'Medium' | 'Low';
   status: string;
+  lifecycleStage?: string;
   notes: string;
+  attachmentDataUrl?: string | null;
   orchestrationSummary: string;
   createdAt: string;
   items?: RequestItem[];
   deliveries?: Delivery[];
+  updates?: IncidentUpdate[];
+  assignments?: RescueAssignment[];
 }
 
 export interface AiAgent {

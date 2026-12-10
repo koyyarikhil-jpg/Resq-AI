@@ -10,11 +10,16 @@ import {
   disasters,
   drivers,
   emergencyRequests,
+  incidentUpdates,
   inventory,
   inventoryTransactions,
   notifications,
   requestItems,
+  rescueAssignments,
+  rescueTeams,
+  shelters,
   vehicles,
+  volunteers,
   warehouses,
 } from '../src/db/schema.ts';
 
@@ -115,9 +120,7 @@ export async function ensureSeedData(): Promise<void> {
       const existingWarehouses = await db
         .select({ count: sql<number>`count(*)::int` })
         .from(warehouses);
-      if ((existingWarehouses[0]?.count ?? 0) > 0) {
-        return;
-      }
+      if ((existingWarehouses[0]?.count ?? 0) === 0) {
 
       // Seed Warehouses A, B, C
       const insertedWarehouses = await db
@@ -728,6 +731,191 @@ export async function ensureSeedData(): Promise<void> {
           details: 'Initialized regional warehouses A/B/C, fleet vehicles, active disasters, and 6-agent AI swarm.',
         },
       ]);
+      }
+
+      // Idempotent seed for Rescue Teams, Shelters, Volunteers, Assignments, and Incident Lifecycle Updates
+      const existingShelters = await db.select({ count: sql<number>`count(*)::int` }).from(shelters);
+      if ((existingShelters[0]?.count ?? 0) === 0) {
+        await db.insert(shelters).values([
+          {
+            code: 'SHL-TN-01',
+            name: 'Tiruvallur High School Relief Camp',
+            region: 'Tiruvallur & Kaveri Basin',
+            latitude: 13.1394,
+            longitude: 79.9072,
+            capacity: 600,
+            occupied: 412,
+            status: 'Near Capacity',
+            facilities: 'Medical Bay · Drinking Water · Solar Microgrid · Kitchen',
+          },
+          {
+            code: 'SHL-CUD-02',
+            name: 'Cuddalore Coastal Cyclone Shelter',
+            region: 'Cuddalore Coastline',
+            latitude: 11.756,
+            longitude: 79.761,
+            capacity: 850,
+            occupied: 510,
+            status: 'Open',
+            facilities: 'Trauma First-Aid · Backup Generator · Dry Rations',
+          },
+          {
+            code: 'SHL-KPM-03',
+            name: 'Kanchipuram Community Relief Hall',
+            region: 'Central Basin',
+            latitude: 12.838,
+            longitude: 79.708,
+            capacity: 400,
+            occupied: 115,
+            status: 'Open',
+            facilities: 'Blankets · Sanitation Units · Pediatric Care',
+          },
+        ]);
+      }
+
+      const existingTeams = await db.select({ count: sql<number>`count(*)::int` }).from(rescueTeams);
+      let seededTeams: Array<{ id: number; teamCode: string; name: string }> = [];
+      if ((existingTeams[0]?.count ?? 0) === 0) {
+        seededTeams = await db
+          .insert(rescueTeams)
+          .values([
+            {
+              teamCode: 'SQD-ALPHA',
+              name: 'Alpha Swift-Water Rescue Squad',
+              specialization: 'Flood Swift-Water',
+              qualifications: 'NDRF Certified · Boat Extraction · Rope Rigging',
+              memberCount: 8,
+              baseRegion: 'Chennai & Tiruvallur',
+              status: 'Responding',
+              contactPhone: '+91-98409-11001',
+            },
+            {
+              teamCode: 'SQD-MED-02',
+              name: 'Bravo Rapid Trauma Unit',
+              specialization: 'Medical Trauma',
+              qualifications: 'Emergency Triage · Paramedic EMT · Field Stabilization',
+              memberCount: 6,
+              baseRegion: 'Vellore & Kanchipuram',
+              status: 'Available',
+              contactPhone: '+91-98409-11002',
+            },
+            {
+              teamCode: 'SQD-SAR-03',
+              name: 'Charlie Urban Search & Evacuation',
+              specialization: 'Urban Search & Rescue',
+              qualifications: 'Structural Shoring · Thermal Drone · Night Extraction',
+              memberCount: 10,
+              baseRegion: 'Cuddalore Coastline',
+              status: 'Available',
+              contactPhone: '+91-98409-11003',
+            },
+          ])
+          .returning({ id: rescueTeams.id, teamCode: rescueTeams.teamCode, name: rescueTeams.name });
+      } else {
+        seededTeams = await db
+          .select({ id: rescueTeams.id, teamCode: rescueTeams.teamCode, name: rescueTeams.name })
+          .from(rescueTeams);
+      }
+
+      const existingVols = await db.select({ count: sql<number>`count(*)::int` }).from(volunteers);
+      if ((existingVols[0]?.count ?? 0) === 0) {
+        await db.insert(volunteers).values([
+          {
+            fullName: 'Deepak Rajendran',
+            email: 'deepak.vol@resq.local',
+            phone: '+91-98412-40111',
+            skills: 'Swift-water Boat Crew · Radio Comms',
+            region: 'Tiruvallur',
+            teamId: seededTeams[0]?.id ?? null,
+            availability: 'Deployed',
+          },
+          {
+            fullName: 'Nandini Subramani',
+            email: 'nandini.vol@resq.local',
+            phone: '+91-98412-40222',
+            skills: 'Trauma Nursing · Shelter Triage',
+            region: 'Cuddalore',
+            teamId: seededTeams[1]?.id ?? null,
+            availability: 'Available',
+          },
+          {
+            fullName: 'Harishankar V.',
+            email: 'harish.vol@resq.local',
+            phone: '+91-98412-40333',
+            skills: 'Supply Sorting · Forklift Operations',
+            region: 'Chennai North',
+            teamId: null,
+            availability: 'Available',
+          },
+        ]);
+      }
+
+      const existingUpdates = await db.select({ count: sql<number>`count(*)::int` }).from(incidentUpdates);
+      const reqList = await db.select().from(emergencyRequests);
+      if ((existingUpdates[0]?.count ?? 0) === 0 && reqList.length > 0) {
+        const updateRows: Array<{
+          requestId: number;
+          stage: string;
+          authorEmail: string;
+          authorRole: string;
+          note: string;
+        }> = [];
+        for (const r of reqList) {
+          if (r.requestCode === 'REQ-2026-001') {
+            updateRows.push(
+              {
+                requestId: r.id,
+                stage: 'REPORTED',
+                authorEmail: 'field.cell@resq.ai',
+                authorRole: 'Emergency Coordinator',
+                note: 'Initial flood distress report logged for Kaveri Basin Sector 4 (1,450 residents affected).',
+              },
+              {
+                requestId: r.id,
+                stage: 'VERIFIED',
+                authorEmail: 'command@resq.ai',
+                authorRole: 'Administrator',
+                note: 'District sensor telemetry confirmed 1.2m bridge inundation; prioritized Critical.',
+              },
+            );
+          } else if (r.requestCode === 'REQ-2026-002') {
+            updateRows.push({
+              requestId: r.id,
+              stage: 'RESPONDING',
+              authorEmail: 'command@resq.ai',
+              authorRole: 'Emergency Coordinator',
+              note: 'Convoy RESQ-TRK-02 dispatched along NH-32 inland bypass corridor.',
+            });
+          } else {
+            updateRows.push({
+              requestId: r.id,
+              stage: r.status === 'Delivered' ? 'RESOLVED' : 'REPORTED',
+              authorEmail: 'system@resq.ai',
+              authorRole: 'Administrator',
+              note: r.status === 'Delivered' ? 'Relief delivery verified and incident closed.' : 'Incident logged.',
+            });
+          }
+        }
+        if (updateRows.length > 0) {
+          await db.insert(incidentUpdates).values(updateRows);
+        }
+      }
+
+      const existingAssignments = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(rescueAssignments);
+      if ((existingAssignments[0]?.count ?? 0) === 0 && seededTeams.length > 0 && reqList.length > 0) {
+        const floodReq = reqList.find((r) => r.requestCode === 'REQ-2026-001') ?? reqList[0];
+        await db.insert(rescueAssignments).values({
+          teamId: seededTeams[0].id,
+          requestId: floodReq.id,
+          missionTitle: 'Sector 4 Riverbank Evacuation & Boat Bridge',
+          taskProgress: 'On Site',
+          progressPct: 55,
+          assignedBy: 'system@resq.ai',
+          notes: 'Two inflatable swift-water boats staged at Tiruvallur Sector 4 embankment.',
+        });
+      }
     } catch (error) {
       seedPromise = null;
       throw error;

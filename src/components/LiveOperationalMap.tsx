@@ -3,7 +3,15 @@ import L from 'leaflet';
 import { Search, ZoomIn, ZoomOut, RotateCcw, X, AlertTriangle } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import { attachResilientDarkLayers } from '../lib/leafletHelpers.ts';
-import type { Delivery, DeliveryRoute, Disaster, EmergencyRequest, Vehicle, Warehouse } from '../types/resq.ts';
+import type {
+  Delivery,
+  DeliveryRoute,
+  Disaster,
+  EmergencyRequest,
+  Shelter,
+  Vehicle,
+  Warehouse,
+} from '../types/resq.ts';
 
 interface MapSnapshot {
   disasters: Disaster[];
@@ -12,10 +20,11 @@ interface MapSnapshot {
   vehicles: Vehicle[];
   deliveries: Delivery[];
   routes: DeliveryRoute[];
+  shelters?: Shelter[];
 }
 
 interface SelectedFeature {
-  kind: 'Disaster' | 'Request' | 'Warehouse' | 'Vehicle' | 'Route';
+  kind: 'Disaster' | 'Request' | 'Warehouse' | 'Vehicle' | 'Route' | 'Shelter';
   title: string;
   subtitle: string;
   details: Array<{ label: string; value: string }>;
@@ -30,6 +39,7 @@ export function LiveOperationalMap() {
     disasters: true,
     requests: true,
     warehouses: true,
+    shelters: true,
     vehicles: true,
     routes: true,
   });
@@ -232,6 +242,28 @@ export function LiveOperationalMap() {
         });
       }
     }
+
+    if (layers.shelters && snapshot.shelters) {
+      for (const sh of snapshot.shelters) {
+        const icon = L.divIcon({
+          className: '',
+          html: `<div style="background:#065F46;border:1.5px solid #6EE7B7;color:#fff;font-size:10px;font-weight:700;padding:2px 5px;border-radius:4px;white-space:nowrap;">${sh.code}</div>`,
+        });
+        const marker = L.marker([sh.latitude, sh.longitude], { icon }).addTo(group);
+        marker.on('click', () => {
+          setSelected({
+            kind: 'Shelter',
+            title: sh.name,
+            subtitle: `${sh.code} · ${sh.region}`,
+            details: [
+              { label: 'Occupancy', value: `${sh.occupied} / ${sh.capacity}` },
+              { label: 'Status', value: sh.status },
+              { label: 'Facilities', value: sh.facilities },
+            ],
+          });
+        });
+      }
+    }
   }, [snapshot, layers]);
 
   const handleSearch = (e: React.FormEvent) => {
@@ -281,6 +313,7 @@ export function LiveOperationalMap() {
               ['disasters', 'Disasters'],
               ['requests', 'Requests'],
               ['warehouses', 'Warehouses'],
+              ['shelters', 'Shelters'],
               ['vehicles', 'Vehicles'],
               ['routes', 'Routes'],
             ] as const

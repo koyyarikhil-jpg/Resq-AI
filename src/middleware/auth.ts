@@ -9,7 +9,10 @@ export type AppRole =
   | 'Administrator'
   | 'Emergency Coordinator'
   | 'Warehouse Manager'
-  | 'Logistics Operator';
+  | 'Logistics Operator'
+  | 'Rescue Personnel'
+  | 'Volunteer'
+  | 'Regular User';
 
 export interface DbUserRecord {
   id: number;
@@ -41,13 +44,14 @@ const DEFAULT_ROLES = [
       'deliveries:manage',
       'routes:approve',
       'agents:run',
+      'rescue:manage',
       'users:manage',
       'settings:manage',
     ]),
   },
   {
     name: 'Emergency Coordinator',
-    description: 'Coordinate relief operations, manage emergency requests, trigger AI swarm plans, and approve dispatches.',
+    description: 'Coordinate relief operations, manage emergency requests, assign rescue teams, trigger AI swarm plans, and approve dispatches.',
     permissionsJson: JSON.stringify([
       'dashboard:view',
       'disasters:manage',
@@ -58,6 +62,7 @@ const DEFAULT_ROLES = [
       'deliveries:manage',
       'routes:approve',
       'agents:run',
+      'rescue:manage',
     ]),
   },
   {
@@ -80,6 +85,37 @@ const DEFAULT_ROLES = [
       'deliveries:manage',
       'routes:view',
       'disasters:view',
+    ]),
+  },
+  {
+    name: 'Rescue Personnel',
+    description: 'Field search & rescue squads: view assigned emergencies, update rescue task progress, and report field status.',
+    permissionsJson: JSON.stringify([
+      'dashboard:view',
+      'disasters:view',
+      'requests:view',
+      'rescue:update',
+      'shelters:view',
+    ]),
+  },
+  {
+    name: 'Volunteer',
+    description: 'Registered disaster volunteers supporting shelter operations, relief packing, and field incident reporting.',
+    permissionsJson: JSON.stringify([
+      'dashboard:view',
+      'requests:report',
+      'shelters:view',
+      'rescue:view',
+    ]),
+  },
+  {
+    name: 'Regular User',
+    description: 'Community members able to submit verified emergency reports, upload evidence, and track incident progress.',
+    permissionsJson: JSON.stringify([
+      'dashboard:view',
+      'requests:report',
+      'disasters:view',
+      'shelters:view',
     ]),
   },
 ];

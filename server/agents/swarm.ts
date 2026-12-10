@@ -33,7 +33,7 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
 
 function getGeminiClient(): GoogleGenAI | null {
   const key = process.env['GEMINI_API_KEY']?.trim();
-  if (!key || key === 'MY_GEMINI_API_KEY' || key.length < 10) {
+  if (!key || key === 'MY_GEMINI_API_KEY' || key.startsWith('AQ.') || key.length < 10) {
     return null;
   }
   return new GoogleGenAI({
@@ -44,6 +44,167 @@ function getGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+async function generateWithRetry(
+  aiClient: GoogleGenAI,
+  params: Parameters<GoogleGenAI['models']['generateContent']>[0],
+  maxAttempts = 3,
+  timeoutMs = 10000,
+) {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const result = await Promise.race([
+        aiClient.models.generateContent(params),
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error(`Gemini request timed out after ${timeoutMs}ms`)), timeoutMs),
+        ),
+      ]);
+      return result;
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryable = /429|500|502|503|504|timeout|rate|unavailable/i.test(msg);
+      if (!retryable || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 350 * Math.pow(2, attempt - 1)));
+    }
+  }
+  throw lastError;
+}
+
+export interface IncidentAnalysisResult {
+  mode: 'Gemini AI' | 'Deterministic Rule Engine';
+  classifiedType: string;
+  severity: 'Critical' | 'High' | 'Medium' | 'Low';
+  urgencyScore: number;
+  estimatedSupplies: Array<{ category: string; quantity: number; unit: string }>;
+  keyRisks: string[];
+  recommendedActions: string[];
+  executiveBriefing: string;
+}
+
+export async function analyzeIncidentWithGemini(input: {
+  description: string;
+  locationName: string;
+  emergencyType?: string;
+  affectedPeople?: number;
+}): Promise<IncidentAnalysisResult> {
+  const people = Math.max(1, Number(input.affectedPeople ?? 150));
+  const aiClient = getGeminiClient();
+
+  if (aiClient) {
+    try {
+      const response = await generateWithRetry(aiClient, {
+        model: 'gemini-4-hydrogen',
+        contents: [
+          `Analyze this emergency field report and return structured triage guidance:`,
+          `Location: ${input.locationName}`,
+          `Reported Type: ${input.emergencyType ?? 'Unspecified'}`,
+          `Estimated Affected People: ${people}`,
+          `Field Notes: ${input.description}`,
+        ].join('\n'),
+        config: {
+          systemInstruction:
+            'You are RESQ AI Incident Triage Analyst. Provide realistic emergency logistics estimates calibrated to affected population.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              classifiedType: { type: Type.STRING },
+              severity: { type: Type.STRING },
+              urgencyScore: { type: Type.NUMBER },
+              estimatedSupplies: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    category: { type: Type.STRING },
+                    quantity: { type: Type.NUMBER },
+                    unit: { type: Type.STRING },
+                  },
+                  required: ['category', 'quantity', 'unit'],
+                },
+              },
+              keyRisks: { type: Type.ARRAY, items: { type: Type.STRING } },
+              recommendedActions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              executiveBriefing: { type: Type.STRING },
+            },
+            required: [
+              'classifiedType',
+              'severity',
+              'urgencyScore',
+              'estimatedSupplies',
+              'keyRisks',
+              'recommendedActions',
+              'executiveBriefing',
+            ],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<IncidentAnalysisResult>;
+      if (parsed.executiveBriefing && parsed.severity) {
+        const normSeverity = (['Critical', 'High', 'Medium', 'Low'].includes(parsed.severity)
+          ? parsed.severity
+          : 'High') as IncidentAnalysisResult['severity'];
+        return {
+          mode: 'Gemini AI',
+          classifiedType: parsed.classifiedType ?? input.emergencyType ?? 'Flood',
+          severity: normSeverity,
+          urgencyScore: Math.min(100, Math.max(10, Math.round(parsed.urgencyScore ?? 75))),
+          estimatedSupplies: parsed.estimatedSupplies ?? [],
+          keyRisks: parsed.keyRisks ?? [],
+          recommendedActions: parsed.recommendedActions ?? [],
+          executiveBriefing: parsed.executiveBriefing,
+        };
+      }
+    } catch (err) {
+      console.warn('Gemini incident analysis unavailable, falling back to deterministic triage:', err);
+    }
+  }
+
+  const lower = `${input.description} ${input.emergencyType ?? ''}`.toLowerCase();
+  const classifiedType = lower.includes('cyclone')
+    ? 'Cyclone'
+    : lower.includes('quake') || lower.includes('seismic')
+      ? 'Earthquake'
+      : lower.includes('landslide') || lower.includes('mud')
+        ? 'Landslide'
+        : lower.includes('rain')
+          ? 'Heavy Rainfall'
+          : input.emergencyType || 'Flood';
+  const severity: IncidentAnalysisResult['severity'] =
+    people >= 800 || /submerged|trapped|collapse|critical|urgent/i.test(lower)
+      ? 'Critical'
+      : people >= 300 || /blocked|stranded|injured/i.test(lower)
+        ? 'High'
+        : 'Medium';
+  const urgencyScore = severity === 'Critical' ? 92 : severity === 'High' ? 76 : 54;
+
+  return {
+    mode: 'Deterministic Rule Engine',
+    classifiedType,
+    severity,
+    urgencyScore,
+    estimatedSupplies: [
+      { category: 'Food Packets', quantity: Math.max(100, Math.ceil(people * 0.5)), unit: 'packets' },
+      { category: 'Drinking Water', quantity: Math.max(200, people), unit: 'bottles' },
+      { category: 'First-Aid Kits', quantity: Math.max(20, Math.ceil(people * 0.08)), unit: 'kits' },
+      { category: 'Blankets', quantity: Math.max(50, Math.ceil(people * 0.2)), unit: 'pieces' },
+    ],
+    keyRisks: [
+      `${classifiedType} access disruption near ${input.locationName}`,
+      people > 500 ? 'High population concentration requiring rapid shelter staging' : 'Localized utility and water contamination risk',
+    ],
+    recommendedActions: [
+      `Stage rescue squad and verify safe elevated corridor to ${input.locationName}`,
+      'Run 6-Agent AI Swarm to lock multi-warehouse allocations and assign transport',
+    ],
+    executiveBriefing: `[Deterministic Rule Engine] Classified ${classifiedType} incident in ${input.locationName} (${people} affected) as ${severity} (${urgencyScore}/100). Immediate supply staging and corridor verification advised.`,
+  };
 }
 
 export interface AllocationPlanItem {
@@ -454,7 +615,7 @@ export async function runAgentSwarmForRequest(
         `Provide a crisp operational summary and conflict resolution note for the human command officer approving dispatch.`,
       ].join('\n');
 
-      const response = await aiClient.models.generateContent({
+      const response = await generateWithRetry(aiClient, {
         model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
